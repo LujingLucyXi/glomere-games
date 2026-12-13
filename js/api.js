@@ -659,31 +659,47 @@ class SupabaseBackend {
     if (!rooms || !rooms.length) err('room not found');
     return this._toRecord(rooms[0], players, submissions);
   }
-  async _persist(record, beforeSubmissionIds) {
+  async _persist(record, beforeSubmissionIds, beforePlayerIds) {
     const { players, submissions, ...roomRow } = record;
-    await this._sb(`rooms?id=eq.${record.id}`, 'PATCH', {
-      code: roomRow.code, game: roomRow.game, status: roomRow.status,
-      judge_mode: roomRow.judge_mode, host_player_id: roomRow.host_player_id,
-      current_round: roomRow.current_round, state: roomRow.state, updated_at: nowIso(),
-    });
-    for (const p of players) {
-      // The players table has no word_en column (V0 schema): strip it on
-      // write. The English word is derived on read in buildView.
-      const { room_id, word_en: _wordEn, ...row } = p;
-      await this._sb('players?on_conflict=id', 'POST', { ...row, room_id }, { Prefer: 'resolution=merge-duplicates,return=representation' });
+    // Persist all player rows in one PostgREST transaction before publishing
+    // the new room phase. In particular, don't expose phase=describe until
+    // every player's undercover assignment has been committed.
+    const currentIds = new Set(players.map((p) => p.id));
+    const removedIds = (beforePlayerIds || []).filter((id) => !currentIds.has(id));
+    if (removedIds.length) {
+      const ids = removedIds.join(',');
+      await this._sb(`submissions?room_id=eq.${record.id}&player_id=in.(${ids})`, 'DELETE');
+      await this._sb(`players?room_id=eq.${record.id}&id=in.(${ids})`, 'DELETE');
+    }
+    if (players.length) {
+      const rows = players.map((p) => {
+        // The players table has no word_en column (V0 schema): strip it on
+        // write. The English word is derived on read in buildView.
+        const { room_id, word_en: _wordEn, ...row } = p;
+        return { ...row, room_id };
+      });
+      await this._sb('players?on_conflict=id', 'POST', rows, { Prefer: 'resolution=merge-duplicates,return=representation' });
     }
     for (const s of submissions) {
       if (beforeSubmissionIds && beforeSubmissionIds.has(s.id)) continue;
       await this._sb('submissions', 'POST', { id: s.id, room_id: s.room_id, player_id: s.player_id, round_no: s.round_no, kind: s.kind, payload: s.payload });
     }
+    // Publish the room state last. Clients only see the new phase after all
+    // related player changes (dealt words / exits / host transfer) are saved.
+    await this._sb(`rooms?id=eq.${record.id}`, 'PATCH', {
+      code: roomRow.code, game: roomRow.game, status: roomRow.status,
+      judge_mode: roomRow.judge_mode, host_player_id: roomRow.host_player_id,
+      current_round: roomRow.current_round, state: roomRow.state, updated_at: nowIso(),
+    });
   }
   async _run(op, args, roomId) {
     const record = await this._loadRoom(roomId);
     const before = new Set(record.submissions.map((s) => s.id));
+    const beforePlayerIds = record.players.map((p) => p.id);
     const store = { rooms: { [roomId]: record } };
     const out = Ops[op](store, this.ctx, args);
     const next = store.rooms[roomId];
-    if (next) await this._persist(next, before);
+    if (next) await this._persist(next, before, beforePlayerIds);
     else await this._sb(`rooms?id=eq.${roomId}`, 'DELETE');
     return out;
   }

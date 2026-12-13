@@ -114,10 +114,24 @@ const actions = {
     session = { roomId: v.room.id, playerId: player.id };
     saveSession(); view = v; startPolling(); render();
   }),
-  'leave-room': () => act(async () => {
-    await GamesAPI.leaveRoom({ roomId: session.roomId, playerId: session.playerId });
-    stopPolling(); clearSession(); view = null; render();
-  }),
+  'leave-room': async () => {
+    // Always let the player leave the local game view, even if the network
+    // request fails. The server-side membership removal is attempted first.
+    let leaveError = '';
+    try {
+      if (session) await GamesAPI.leaveRoom({ roomId: session.roomId, playerId: session.playerId });
+    } catch (e) {
+      leaveError = e.message || String(e);
+    } finally {
+      stopPolling();
+      if (countdownTimer) clearInterval(countdownTimer);
+      countdownTimer = null;
+      clearSession();
+      view = null;
+      errorMsg = leaveError ? L('已退出本机游戏；服务器同步失败：', 'Left this device; server sync failed: ') + leaveError : '';
+      render();
+    }
+  },
   'add-bots-1': () => act(() => GamesAPI.addBots({ roomId: session.roomId, playerId: session.playerId, count: 1 })),
   'add-bots-3': () => act(() => GamesAPI.addBots({ roomId: session.roomId, playerId: session.playerId, count: 3 })),
   'remove-bot': (el) => act(() => GamesAPI.removeBot({ roomId: session.roomId, playerId: session.playerId, botId: el.dataset.bot })),
@@ -408,7 +422,9 @@ function undercoverHtml() {
     body += isHost ? `<button class="primary" data-action="advance">${st.winnerSide ? t('finish') : t('next')}</button>` : `<p>${t('waitingHost')}</p>`;
   }
   return `<header><button class="lang" data-action="toggle-lang">${lang() === 'zh' ? 'EN' : '中文'}</button></header>
-  <h1>${gameName('undercover')}</h1>${body}<p class="stuck">${t('hardRefresh')}</p>${errLine()}`;
+  <h1>${gameName('undercover')}</h1>${body}
+  <button class="ghost" data-action="leave-room">${t('leaveRoom')}</button>
+  <p class="stuck">${t('hardRefresh')}</p>${errLine()}`;
 }
 function aliveWordPlayers() { return view.players.filter((p) => p.alive && !p.is_judge); }
 
